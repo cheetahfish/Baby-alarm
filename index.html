@@ -28,9 +28,15 @@ dl{margin:0;display:grid;grid-template-columns:1fr auto;gap:12px 16px;background
 dt{color:var(--soft)}dd{margin:0;font-weight:650;text-align:right}
 .note{background:var(--go);color:#2b1a00;border-radius:18px;padding:14px 18px;font-weight:600}
 body.alarm{background:var(--bad)}body.alarm .soft,body.alarm dt{color:#fff}body.alarm dl,body.alarm .meter,body.alarm button:not(.main){background:#8f1029}
+#count{font-size:26px;font-weight:700}
+/* Once a second, well below the rate that can trigger seizures. */
+body.flash{animation:flash 1s step-end infinite}
+@keyframes flash{50%{background:#4a0a18}}
+.hold{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;background-image:linear-gradient(#6a55b8,#6a55b8);background-repeat:no-repeat;background-size:0 100%}
+.hold.held{background-size:100% 100%;transition:background-size 2s linear}
 .code{font:600 15px/1.4 ui-monospace,Menlo,monospace;text-align:center;overflow-wrap:anywhere}
 .row{display:grid;gap:10px}
-@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
 <body>
@@ -55,25 +61,27 @@ body.alarm{background:var(--bad)}body.alarm .soft,body.alarm dt{color:#fff}body.
   <div><p class="soft">What the microphone hears</p><div class="meter"><i id="bMeter"></i></div></div>
   <dl><dt>Parent phones listening</dt><dd id="bCount">0</dd><dt>This phone's battery</dt><dd id="bBatt"></dd><dt>Connection services</dt><dd id="bServers"></dd></dl>
   <p class="code" id="bCode"></p>
-  <div class="row push"><button id="showPair">Pair another phone</button><button id="reset">Forget all paired phones</button><button id="bStop">Stop</button></div>
+  <div class="row push"><button id="showPair">Pair another phone</button><button id="reset">Forget all paired phones</button><button id="bStop" class="hold">Hold 2 seconds to stop</button></div>
 </main>
 
 <main id="parent" hidden>
   <h1 id="pTitle" role="status">Connecting…</h1>
   <p id="pText" class="soft"></p>
+  <p id="count" hidden></p>
   <button id="hush" class="main" hidden>Silence alarm for 2 minutes</button>
+  <button id="quiet" hidden></button>
   <button id="unblock" class="main" hidden>Tap to turn the sound on</button>
   <p id="pNote" class="note" role="alert" hidden></p>
   <div><p class="soft">Sound from the baby</p><div class="meter"><i id="pMeter"></i></div></div>
   <dl><dt>Baby phone battery</dt><dd id="pBaby">Waiting</dd><dt>This phone's battery</dt><dd id="pBatt"></dd><dt>Connection</dt><dd id="pPath">Waiting</dd><dt>Sound data used</dt><dd id="pData">0 MB</dd><dt>Connection services</dt><dd id="pServers"></dd></dl>
   <p class="code" id="pCode"></p>
-  <div class="row push"><button id="testAlarm">Test the alarm</button><button id="pStop">Stop listening</button></div>
+  <div class="row push"><button id="testAlarm" class="hold">Hold 2 seconds to test the alarm</button><button id="pStop" class="hold">Hold 2 seconds to stop listening</button></div>
 </main>
 
 <audio id="sound" playsinline></audio>
 <audio id="siren" playsinline loop></audio>
-<script src="config.js?v=4"></script>
-<script src="qrcode.js?v=4"></script>
-<script src="app.js?v=4"></script>
+<script src="config.js?v=5"></script>
+<script src="qrcode.js?v=5"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

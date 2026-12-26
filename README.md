@@ -10,6 +10,13 @@ It is hosted with GitHub Pages, from the root of this branch. Open it on the pho
 
 Known limits: both screens must stay on, iPhone browsers don't share the battery level, and setting up a connection needs internet, even at home. The three servers that connect the phones are free public ones. There is no relay, so networks that block direct connections between phones don't work. Messages through them are encrypted with the pairing key. Raise `?v=` in `index.html` and `VERSION` in `app.js` after a script change, so phones don't keep an old copy.
 
+## Alarm
+
+- The baby phone never makes a sound.
+- Setup is silent: the parent phone plays no live sound and no alarm until someone taps "I've left the room", or for 5 minutes at most.
+- Lost connection: after 5 seconds the screen flashes and counts down, soft chimes start after 15, growing to full strength at 60. One tap silences it for 2 minutes.
+- Stopping takes a 2-second hold and never sets off the alarm.
+
 ## Debug code
 
 Both screens show a line such as `P4 S110 H1 O1 Nwi-/w-- connected`.

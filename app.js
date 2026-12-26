@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 4; // keep the same as ?v= in index.html
+const VERSION = 5; // keep the same as ?v= in index.html
 const $ = id => document.getElementById(id);
 const C = window.CONFIG;
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -165,6 +165,17 @@ document.addEventListener('visibilitychange', keepAwake);
 const awakeProblem = () => !lock || lock.released
   ? "This phone won't stay awake by itself. Turn off low power mode, or set auto-lock to never." : '';
 
+// For buttons that would be bad to hit by accident: nothing happens until they are held for two seconds.
+function holdButton(button, action) {
+  let timer;
+  const down = () => { clearTimeout(timer); button.classList.add('held'); timer = setTimeout(() => { up(); action(); }, C.holdMs); };
+  const up = () => { clearTimeout(timer); button.classList.remove('held'); };
+  button.addEventListener('pointerdown', down);
+  for (const e of ['pointerup', 'pointercancel', 'pointerleave', 'blur', 'keyup']) button.addEventListener(e, up);
+  button.addEventListener('keydown', e => { if (!e.repeat && (e.key === 'Enter' || e.key === ' ')) down(); });
+  button.addEventListener('contextmenu', e => e.preventDefault());
+}
+
 // ---------- baby phone ----------
 async function startBaby() {
   let secret = store.get('babyKey');
@@ -237,7 +248,8 @@ async function startBaby() {
         p.mine.add(e.candidate.type); sig.send(from, { t: 'ice', sid: m.sid, c: e.candidate });
       };
       pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' && parents.get(from) === p) drop(from); };
-      p.dc.onopen = () => { store.set('hasPaired', '1'); pairOpen = false; tick(); };
+      p.dc.onopen = () => { store.set('hasPaired', '1'); pairOpen = false; parentStopped = false; tick(); };
+      p.dc.onmessage = e => { parentStopped = e.data === 'stopped'; };
       p.dc.onclose = () => { if (parents.get(from) === p) drop(from); };
       await pc.setLocalDescription(await pc.createOffer());
       sig.send(from, { t: 'offer', sid: m.sid, sdp: pc.localDescription });
@@ -254,7 +266,10 @@ async function startBaby() {
     if (ctx.state !== 'running') return 'paused';
     return Date.now() - lastSound > C.silentMicMs ? 'silent' : 'ok';
   };
+  let stopping = false, parentStopped = false;
   const send = extra => {
+    if (stopping) return; // a later message would hide that this phone was stopped
+    stopping = !!extra?.stopped;
     const msg = JSON.stringify({ batt: myBattery(), mic: micState(), level, hidden: document.hidden, ...extra });
     for (const p of parents.values()) if (p.dc.readyState === 'open') p.dc.send(msg);
   };
@@ -272,9 +287,9 @@ async function startBaby() {
     $('bCount').textContent = n;
     $('bBatt').textContent = battText(myBattery());
     $('pair').hidden = !pairOpen; $('showPair').hidden = pairOpen;
-    $('bTitle').textContent = n ? 'Listening to the baby' : pairOpen ? 'Pair the parent phone' : 'Waiting for the parent phone';
+    $('bTitle').textContent = n ? 'Listening to the baby' : pairOpen ? 'Pair the parent phone' : parentStopped ? 'The parent phone was stopped on purpose' : 'Waiting for the parent phone';
     $('bText').textContent = n ? 'Put this phone near the baby, plugged in, with the screen on. It makes no sound itself.' : 'Nobody can hear the baby yet.';
-    note($('bNote'), mic !== 'ok' ? 'The microphone has stopped. Tap Stop, then start again if this stays.'
+    note($('bNote'), mic !== 'ok' ? 'The microphone has stopped. Stop, then start again if this stays.'
       : sig.taken ? 'This baby phone is already running in another tab.'
       : !n && sig.problem() || awakeProblem());
     $('bServers').textContent = sig.count;
@@ -283,10 +298,12 @@ async function startBaby() {
   setInterval(tick, 500); tick();
   document.addEventListener('visibilitychange', () => send());
   addEventListener('pagehide', () => send({ stopped: true }));
+  addEventListener('pageshow', () => { stopping = false; });
   $('showPair').onclick = () => { pairOpen = true; tick(); };
-  $('bStop').onclick = () => { send({ stopped: true }); setTimeout(() => { location.hash = ''; location.reload(); }, 200); };
+  const stop = () => { send({ stopped: 'button' }); setTimeout(() => { location.hash = ''; location.reload(); }, 200); };
+  holdButton($('bStop'), stop);
   $('reset').onclick = e => {
-    if (e.target.dataset.sure) { store.set('babyKey', ''); store.set('hasPaired', ''); return $('bStop').onclick(); }
+    if (e.target.dataset.sure) { store.set('babyKey', ''); store.set('hasPaired', ''); return stop(); }
     e.target.dataset.sure = 1; e.target.textContent = 'Tap again to forget them';
     setTimeout(() => { delete e.target.dataset.sure; e.target.textContent = 'Forget all paired phones'; }, 4000);
   };
@@ -304,7 +321,13 @@ function wav(seconds, fn) {
 }
 async function startParent(secret) {
   const quiet = wav(1, () => 0);
-  const alarmSound = wav(1, t => (t % 0.5 < 0.35 ? 1 : 0) * Math.sign(Math.sin(2 * Math.PI * (t < 0.5 ? 880 : 1175) * t)) * 0.8);
+  // iPhones ignore volume set by a page, so the growing loudness is part of the recording.
+  const chime = t => (Math.sin(2 * Math.PI * 660 * t) + 0.6 * Math.sin(2 * Math.PI * 1320 * t) + 0.4 * Math.sin(2 * Math.PI * 1980 * t)) / 2 * Math.exp(-4 * t) * Math.min(1, t * 80);
+  const rising = ms => wav(ms / 1000, t => { // rare soft chimes that come closer together and grow to full strength
+    const p = t * 1000 / ms, beat = p < 0.5 ? 3 : p < 0.8 ? 1.5 : 0.75;
+    return chime(t % beat) * 0.05 * 18 ** p;
+  });
+  const sounds = { quiet, rising: rising(C.risingMs), testRising: rising(C.testRisingMs), loud: wav(1, t => chime(t % 0.5)) };
   const sound = $('sound'), siren = $('siren');
   // Both players must start inside the tap; after that the page may switch what they play.
   // The siren loops silence until needed, so it is already allowed to play when it matters.
@@ -316,8 +339,8 @@ async function startParent(secret) {
   show('parent'); wantLock = true; keepAwake(); await readBattery;
 
   const me = 'bp' + rand(15).replace(/[-_]/g, 'x');
-  let pc = null, sid = '', sidAt = 0, triedAt = 0, last = Date.now(), info = null, everHeard = false;
-  let hellos = 0, offers = 0, mine = new Set(), theirs = new Set(), snooze = 0, testing = false, ringing = false, blocked = false, path = 'Waiting', bytes = 0, oldBytes = 0, soundAt = Date.now();
+  let channel = null, pc = null, sid = '', sidAt = 0, triedAt = 0, last = Date.now(), info = null, everHeard = false;
+  let hellos = 0, offers = 0, mine = new Set(), theirs = new Set(), snooze = 0, quietUntil = 0, testing = 0, playing = 'quiet', badSince = 0, alarmSince = 0, blocked = false, path = 'Waiting', bytes = 0, oldBytes = 0, soundAt = Date.now();
 
   function hello() { // ask the baby phone for a fresh connection
     pc?.close(); pc = null; oldBytes += bytes; bytes = 0;
@@ -335,9 +358,13 @@ async function startParent(secret) {
         if (!e.candidate?.candidate) return;
         mine.add(e.candidate.type); sig.send(from, { t: 'ice', sid: forSid, c: e.candidate });
       };
-      p.ontrack = e => { sound.srcObject = e.streams[0]; playSound(); };
+      p.ontrack = e => { sound.srcObject = e.streams[0]; muteIfQuiet(); playSound(); };
       p.ondatachannel = e => {
-        e.channel.onmessage = x => { if (p === pc) { info = JSON.parse(x.data); last = Date.now(); if (!everHeard) soundAt = last; everHeard = true; draw(); } };
+        channel = e.channel;
+        e.channel.onmessage = x => { if (p === pc) {
+          // Started again after a stop on purpose: someone is standing by it, so set up quietly again.
+          if (info?.stopped === 'button') quietUntil = Date.now() + C.quietMs;
+          info = JSON.parse(x.data); last = Date.now(); if (!everHeard) { soundAt = last; quietUntil = last + C.quietMs; } everHeard = true; draw(); } };
       };
       await p.setRemoteDescription(m.sdp);
       await p.setLocalDescription(await p.createAnswer());
@@ -351,24 +378,28 @@ async function startParent(secret) {
   });
 
   const playSound = () => sound.play().then(() => { blocked = false; }, e => { if (e.name !== 'AbortError') blocked = true; }).then(draw);
-  function ring(on) {
-    if (on !== ringing) { ringing = on; siren.src = on ? alarmSound : quiet; siren.play().catch(() => { blocked = true; }); }
-    else if (siren.paused) siren.play().catch(() => { blocked = true; });
-    if (on) navigator.vibrate?.([400, 200, 400]);
+  function play(name) {
+    const changed = name !== playing;
+    if (changed) { playing = name; siren.src = sounds[name]; }
+    if (changed || siren.paused) siren.play().catch(e => { if (e.name !== 'AbortError') blocked = true; });
+    if (name === 'loud') navigator.vibrate?.([400, 200, 400]);
   }
+  // While both phones are in one room: no live sound (it would howl) and no alarm. Ends by itself.
+  const isQuiet = () => Date.now() < quietUntil;
+  function muteIfQuiet() { sound.srcObject?.getAudioTracks?.().forEach(t => { t.enabled = !isQuiet(); }); }
 
   // What is wrong right now, worst first. Returns [title, text] or null.
   function problem() {
     const gone = Date.now() - last;
-    if (info?.stopped) return ['Baby phone was stopped', 'You are not hearing the baby.'];
-    if (gone > C.alarmAfterMs) return everHeard
-      ? ['Connection lost', `Nothing from the baby phone since ${new Date(last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Trying to reconnect.`]
-      : offers ? ['Found the baby phone, but the network blocks the sound', 'Put both phones on the same home Wi-Fi. Guest and café networks often block phones from talking to each other.']
+    if (info?.stopped === 'button') return ['Stopped on purpose', 'Someone held Stop on the baby phone. You are not hearing the baby.'];
+    if (info?.stopped) return ['The baby phone closed this page', 'You are not hearing the baby.'];
+    if (everHeard && gone > C.warnAfterMs) return ['Connection lost', `Nothing from the baby phone since ${new Date(last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Trying to reconnect.`];
+    if (!everHeard && gone > C.giveUpMs) return offers ? ['Found the baby phone, but the network blocks the sound', 'Put both phones on the same home Wi-Fi. Guest and café networks often block phones from talking to each other.']
       : ["Can't reach the baby phone", 'Check that it is open on the baby screen and online.'];
     if (!everHeard) return null;
     if (info.hidden) return ['Baby phone left this page', 'Its screen is off or another app is open, so the sound may stop.'];
     if (info.mic !== 'ok') return ["The baby phone's microphone stopped", 'A phone call or another app may have taken it.'];
-    if (Date.now() - soundAt > C.alarmAfterMs) return ['No sound is arriving', 'The phones are connected, but the sound has stopped.'];
+    if (Date.now() - soundAt > C.warnAfterMs) return ['No sound is arriving', 'The phones are connected, but the sound has stopped.'];
     if (blocked) return ['Sound is off on this phone', 'Tap the button below to hear the baby.'];
     return null;
   }
@@ -376,17 +407,35 @@ async function startParent(secret) {
     const bad = problem(), gone = Date.now() - last;
     if (!bad) snooze = 0;
     // Until the first contact this is just "still connecting", so no siren.
-    const loud = testing || (bad && everHeard && Date.now() > snooze);
-    ring(!!loud);
-    document.body.classList.toggle('alarm', !!(testing || bad && everHeard));
-    $('hush').hidden = !loud || testing;
+    const quiet = isQuiet(), left = Math.ceil((quietUntil - Date.now()) / 1000);
+    const onPurpose = info?.stopped === 'button';
+    if (!bad || quiet) badSince = 0; else if (!badSince) badSince = Date.now();
+    const warn = bad && everHeard && !onPurpose && !quiet, snoozed = Date.now() < snooze;
+    const wait = Math.ceil((badSince + C.chimeAfterMs - Date.now()) / 1000); // seconds until the first chime
+    const alarm = warn && !snoozed && wait <= 0;
+    const clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    if (!alarm) alarmSince = 0; else if (!alarmSince) alarmSince = Date.now();
+    muteIfQuiet();
+    play(testing ? (Date.now() - testing < C.testRisingMs ? 'testRising' : 'loud')
+      : !alarm ? 'quiet'
+      : Date.now() - alarmSince < C.risingMs ? 'rising' : 'loud');
+    document.body.classList.toggle('alarm', !!(testing || warn));
+    document.body.classList.toggle('flash', !!(testing || warn && !snoozed));
+    $('count').hidden = !warn || !!testing || alarm;
+    $('count').textContent = !warn || alarm ? '' : snoozed ? `Alarm silenced for ${clock(Math.ceil((snooze - Date.now()) / 1000))}` : `First soft sound in ${wait}`;
+    $('hush').hidden = !testing && !(warn && !snoozed);
+    $('quiet').classList.toggle('main', quiet);
+    $('hush').textContent = testing ? 'Stop the test' : 'Silence alarm for 2 minutes';
+    $('quiet').hidden = !everHeard || !!testing || onPurpose;
+    $('testAlarm').hidden = !everHeard || quiet; // nothing here can make a noise during setup
+    $('quiet').textContent = quiet ? "I've left the room" : 'Going in to the baby? Go quiet';
     $('unblock').hidden = !blocked;
-    const [title, text] = testing ? ['This is the alarm', 'It sounds when you can no longer hear the baby.'] : bad
+    const [title, text] = testing ? ['This is the alarm', 'It starts softly and grows louder when you can no longer hear the baby.'] : bad
       || (!everHeard ? ['Connecting…', 'Looking for the baby phone.']
-        : gone > C.warnAfterMs ? ['Reconnecting…', 'The signal dropped a moment ago.']
+        : quiet ? ['Setting up', 'The phones are connected. The bar below moves when the baby phone hears something.']
         : ['Listening', 'You can hear the baby. This microphone is off.']);
     if ($('pTitle').textContent !== title) $('pTitle').textContent = title;
-    $('pText').textContent = text;
+    $('pText').textContent = text + (quiet && !testing && !onPurpose ? ` Sound and alarm turn on by themselves in ${clock(left)}.` : '');
     $('pMeter').style.width = (bad || !info ? 0 : info.level) + '%';
     $('pBaby').textContent = info ? battText(info.batt) : 'Waiting';
     $('pBatt').textContent = battText(myBattery());
@@ -417,10 +466,17 @@ async function startParent(secret) {
     draw();
   }, 1000);
   draw();
-  $('hush').onclick = () => { snooze = Date.now() + C.snoozeMs; draw(); };
+  $('hush').onclick = () => { if (testing) testing = 0; else snooze = Date.now() + C.snoozeMs; draw(); };
   $('unblock').onclick = () => { siren.play().catch(() => {}); playSound(); };
-  $('testAlarm').onclick = () => { testing = true; draw(); setTimeout(() => { testing = false; draw(); }, 3000); };
-  $('pStop').onclick = () => { pc?.close(); sig.close(); location.reload(); };
+  $('quiet').onclick = () => { quietUntil = isQuiet() ? 0 : Date.now() + C.quietMs; testing = 0; draw(); };
+  holdButton($('testAlarm'), () => {
+    const mine = testing = Date.now(); draw();
+    setTimeout(() => { if (testing === mine) { testing = 0; draw(); } }, C.testRisingMs + 3000);
+  });
+  holdButton($('pStop'), () => {
+    if (channel?.readyState === 'open') channel.send('stopped');
+    setTimeout(() => { pc?.close(); sig.close(); location.reload(); }, 200);
+  });
 }
 
 // ---------- first screen ----------
