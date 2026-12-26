@@ -1,0 +1,337 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const C = window.CONFIG;
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = u => btoa(String.fromCharCode(...new Uint8Array(u))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+const unb64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const rand = n => b64(crypto.getRandomValues(new Uint8Array(n)));
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode: pairing lasts until the page closes */ } },
+};
+const show = id => { for (const m of document.querySelectorAll('main')) m.hidden = m.id !== id; };
+const note = (el, text) => { if (el.textContent !== text) el.textContent = text; el.hidden = !text; };
+
+// ---------- pairing key: names the room and encrypts everything the server sees ----------
+async function openKey(secret) {
+  const raw = unb64(secret);
+  if (raw.length !== 32) throw new Error('bad key');
+  const hash = async label => b64(await crypto.subtle.digest('SHA-256', enc.encode(label + secret))).replace(/[-_]/g, 'x');
+  return {
+    room: 'bm' + (await hash('room')).slice(0, 30),
+    token: (await hash('token')).slice(0, 20),
+    aes: await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']),
+  };
+}
+async function seal(key, obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return { iv: b64(iv), d: b64(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key.aes, enc.encode(JSON.stringify(obj)))) };
+}
+async function unseal(key, p) {
+  return JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(p.iv) }, key.aes, unb64(p.d))));
+}
+
+// ---------- signalling: a self-healing socket to a PeerJS server ----------
+class Signal {
+  constructor(key, id, token, onMessage, onState) {
+    Object.assign(this, { key, id, token, onMessage, onState, tries: 0, closed: false, inbox: Promise.resolve() });
+    this.open();
+    this.beat = setInterval(() => this.raw({ type: 'HEARTBEAT' }), 5000);
+    this.online = () => { if (this.ws.readyState > 1) { clearTimeout(this.timer); this.open(); } };
+    addEventListener('online', this.online);
+  }
+  open() {
+    if (this.closed) return;
+    const ws = this.ws = new WebSocket(`${C.signal}?key=peerjs&id=${this.id}&token=${this.token}&version=1.5.5`);
+    ws.onmessage = e => {
+      let m; try { m = JSON.parse(e.data); } catch { return; }
+      if (m.type === 'OPEN') { this.tries = 0; this.onState('open'); }
+      if (m.type === 'ID-TAKEN') this.onState('taken');
+      // One at a time, so an address never overtakes the offer it belongs to.
+      if (m.type === 'OFFER' && m.payload) this.inbox = this.inbox.then(async () => {
+        if (!this.closed) await this.onMessage(m.src, await unseal(this.key, m.payload));
+      }).catch(err => console.warn('ignored message', err.name));
+    };
+    ws.onclose = () => {
+      if (this.closed || ws !== this.ws) return;
+      this.onState('closed');
+      this.timer = setTimeout(() => this.open(), Math.min(10000, 1000 * 2 ** this.tries++));
+    };
+  }
+  raw(m) { if (this.ws.readyState === 1) this.ws.send(JSON.stringify(m)); }
+  async send(dst, obj) { this.raw({ type: 'OFFER', dst, payload: await seal(this.key, obj) }); }
+  close() { this.closed = true; clearInterval(this.beat); clearTimeout(this.timer); removeEventListener('online', this.online); this.ws.close(); }
+}
+
+// ---------- things both phones do ----------
+let battery = null;
+const readBattery = navigator.getBattery
+  ? navigator.getBattery().then(b => { battery = b; }).catch(() => {}) : Promise.resolve();
+const myBattery = () => battery ? { pct: Math.round(battery.level * 100), charging: battery.charging } : null;
+const battText = b => b ? `${b.pct}%${b.charging ? ', charging' : ''}` : 'Not shared by this browser';
+
+let lock = null, wantLock = false;
+async function keepAwake() {
+  if (!wantLock || document.visibilityState !== 'visible' || (lock && !lock.released)) return;
+  try { lock = await navigator.wakeLock.request('screen'); } catch { lock = null; }
+}
+setInterval(keepAwake, 5000);
+document.addEventListener('visibilitychange', keepAwake);
+const awakeProblem = () => !lock || lock.released
+  ? "This phone won't stay awake by itself. Turn off low power mode, or set auto-lock to never." : '';
+
+// ---------- baby phone ----------
+async function startBaby() {
+  let secret = store.get('babyKey');
+  if (!secret) { secret = rand(32); store.set('babyKey', secret); }
+  // Asked for first, while the tap still counts. Noise suppression is off because it can treat crying as noise.
+  const wanted = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } };
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  ctx.resume();
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia(wanted); } catch (e) {
+    ctx.close();
+    note($('homeMsg'), e.name === 'NotAllowedError'
+      ? 'The microphone is blocked. Allow it for this page in your browser settings, then try again.'
+      : "Couldn't start the microphone: " + e.name);
+    return;
+  }
+  note($('homeMsg'), '');
+  const key = await openKey(secret);
+  show('baby'); wantLock = true; keepAwake(); await readBattery;
+
+  const link = location.href.split('#')[0] + '#' + secret;
+  const qr = qrcode(0, 'M'); qr.addData(link); qr.make();
+  $('qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
+  $('share').onclick = async () => {
+    try {
+      if (navigator.share) await navigator.share({ url: link });
+      else { await navigator.clipboard.writeText(link); $('share').textContent = 'Link copied'; }
+    } catch { /* closed the share sheet */ }
+  };
+
+  const an = ctx.createAnalyser(); an.fftSize = 2048;
+  const buf = new Float32Array(an.fftSize);
+  let source, track, level = 0, lastSound = Date.now(), restarting = false, server = 'starting', pairOpen = !store.get('hasPaired');
+  const useStream = s => {
+    source?.disconnect(); stream = s; track = s.getAudioTracks()[0];
+    source = ctx.createMediaStreamSource(s); source.connect(an);
+    lastSound = Date.now();
+  };
+  useStream(stream);
+
+  const parents = new Map(); // parent id -> { pc, dc, sid }
+  const live = () => [...parents.values()].filter(p => p.dc.readyState === 'open' && p.pc.connectionState === 'connected');
+
+  async function restartMic() {
+    if (restarting) return;
+    restarting = true;
+    try {
+      const s = await navigator.mediaDevices.getUserMedia(wanted);
+      stream.getTracks().forEach(t => t.stop());
+      useStream(s);
+      for (const p of parents.values()) p.pc.getSenders().forEach(x => x.replaceTrack(track));
+    } catch { /* still taken by a call or another app; the next check tries again */ }
+    restarting = false;
+  }
+
+  const drop = id => { const p = parents.get(id); if (p) { p.pc.close(); parents.delete(id); } };
+  const sig = new Signal(key, key.room, key.token, async (from, m) => {
+    if (m.t === 'hello') {
+      if (parents.get(from)?.sid === m.sid) return;
+      drop(from);
+      const pc = new RTCPeerConnection({ iceServers: C.iceServers });
+      const p = { pc, dc: pc.createDataChannel('status'), sid: m.sid };
+      parents.set(from, p);
+      pc.addTrack(track, stream);
+      pc.onicecandidate = e => e.candidate && sig.send(from, { t: 'ice', sid: m.sid, c: e.candidate });
+      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' && parents.get(from) === p) drop(from); };
+      p.dc.onopen = () => { store.set('hasPaired', '1'); pairOpen = false; tick(); };
+      p.dc.onclose = () => { if (parents.get(from) === p) drop(from); };
+      await pc.setLocalDescription(await pc.createOffer());
+      sig.send(from, { t: 'offer', sid: m.sid, sdp: pc.localDescription });
+      return;
+    }
+    const p = parents.get(from);
+    if (!p || p.sid !== m.sid) return;
+    if (m.t === 'answer') await p.pc.setRemoteDescription(m.sdp);
+    if (m.t === 'ice') await p.pc.addIceCandidate(m.c);
+  }, s => { server = s; });
+
+  const micState = () => {
+    if (track.readyState !== 'live' || track.muted) return 'blocked';
+    if (ctx.state !== 'running') return 'paused';
+    return Date.now() - lastSound > C.silentMicMs ? 'silent' : 'ok';
+  };
+  const send = extra => {
+    const msg = JSON.stringify({ batt: myBattery(), mic: micState(), level, hidden: document.hidden, ...extra });
+    for (const p of parents.values()) if (p.dc.readyState === 'open') p.dc.send(msg);
+  };
+  function tick() {
+    an.getFloatTimeDomainData(buf);
+    let sum = 0; for (const x of buf) sum += x * x;
+    const rms = Math.sqrt(sum / buf.length);
+    if (rms > 0 && ctx.state === 'running') lastSound = Date.now();
+    level = rms > 0 ? Math.max(0, Math.min(100, Math.round((20 * Math.log10(rms) + 70) * 1.6))) : 0;
+    if (ctx.state !== 'running') ctx.resume().catch(() => {});
+    const mic = micState(), n = live().length;
+    if (mic === 'blocked' || mic === 'silent') restartMic();
+    send();
+    $('bMeter').style.width = level + '%';
+    $('bCount').textContent = n;
+    $('bBatt').textContent = battText(myBattery());
+    $('pair').hidden = !pairOpen; $('showPair').hidden = pairOpen;
+    $('bTitle').textContent = n ? 'Listening to the baby' : pairOpen ? 'Pair the parent phone' : 'Waiting for the parent phone';
+    $('bText').textContent = n ? 'Put this phone near the baby, plugged in, with the screen on. It makes no sound itself.' : 'Nobody can hear the baby yet.';
+    note($('bNote'), mic !== 'ok' ? 'The microphone has stopped. Tap Stop, then start again if this stays.'
+      : server === 'taken' ? 'This baby phone is already running in another tab.'
+      : server === 'closed' && !n ? 'No internet connection. Trying again…' : awakeProblem());
+  }
+  setInterval(tick, 500); tick();
+  document.addEventListener('visibilitychange', () => send());
+  addEventListener('pagehide', () => send({ stopped: true }));
+  $('showPair').onclick = () => { pairOpen = true; tick(); };
+  $('bStop').onclick = () => { send({ stopped: true }); setTimeout(() => { location.hash = ''; location.reload(); }, 200); };
+  $('reset').onclick = e => {
+    if (e.target.dataset.sure) { store.set('babyKey', ''); store.set('hasPaired', ''); return $('bStop').onclick(); }
+    e.target.dataset.sure = 1; e.target.textContent = 'Tap again to forget them';
+    setTimeout(() => { delete e.target.dataset.sure; e.target.textContent = 'Forget all paired phones'; }, 4000);
+  };
+}
+
+// ---------- parent phone ----------
+// WAV made in the page. Played through <audio>, which iPhones don't mute with the silent switch as they do Web Audio.
+function wav(seconds, fn) {
+  const rate = 16000, n = Math.round(rate * seconds), v = new DataView(new ArrayBuffer(44 + n * 2));
+  const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, 32000 * fn(i / rate), true);
+  return URL.createObjectURL(new Blob([v], { type: 'audio/wav' }));
+}
+async function startParent(secret) {
+  const quiet = wav(1, () => 0);
+  const alarmSound = wav(1, t => (t % 0.5 < 0.35 ? 1 : 0) * Math.sign(Math.sin(2 * Math.PI * (t < 0.5 ? 880 : 1175) * t)) * 0.8);
+  const sound = $('sound'), siren = $('siren');
+  // Both players must start inside the tap; after that the page may switch what they play.
+  // The siren loops silence until needed, so it is already allowed to play when it matters.
+  sound.src = quiet; siren.src = quiet;
+  sound.play().catch(() => {}); siren.play().catch(() => {});
+  let key;
+  try { key = await openKey(secret); } catch { note($('homeMsg'), "That pairing link isn't complete. Scan the code again."); return; }
+  store.set('parentKey', secret);
+  show('parent'); wantLock = true; keepAwake(); await readBattery;
+
+  const me = 'bp' + rand(15).replace(/[-_]/g, 'x');
+  let pc = null, sid = '', sidAt = 0, last = Date.now(), info = null, everHeard = false, server = 'starting';
+  let snooze = 0, testing = false, ringing = false, blocked = false, path = 'Waiting', bytes = 0, oldBytes = 0, soundAt = Date.now();
+
+  function hello() { // ask the baby phone for a fresh connection
+    pc?.close(); pc = null; oldBytes += bytes; bytes = 0;
+    sid = rand(6); sidAt = Date.now();
+    sig.send(key.room, { t: 'hello', sid });
+  }
+  const sig = new Signal(key, me, rand(12), async (from, m) => {
+    if (from !== key.room || m.sid !== sid) return;
+    if (m.t === 'offer') {
+      const mine = m.sid;
+      pc?.close();
+      const p = pc = new RTCPeerConnection({ iceServers: C.iceServers });
+      p.onicecandidate = e => e.candidate && sig.send(from, { t: 'ice', sid: mine, c: e.candidate });
+      p.ontrack = e => { sound.srcObject = e.streams[0]; playSound(); };
+      p.ondatachannel = e => {
+        e.channel.onmessage = x => { if (p === pc) { info = JSON.parse(x.data); last = Date.now(); if (!everHeard) soundAt = last; everHeard = true; draw(); } };
+      };
+      await p.setRemoteDescription(m.sdp);
+      await p.setLocalDescription(await p.createAnswer());
+      sig.send(from, { t: 'answer', sid: mine, sdp: p.localDescription });
+    }
+    if (m.t === 'ice' && pc) await pc.addIceCandidate(m.c);
+  }, s => { server = s; if (s === 'open' && Date.now() - last > 2000 || s === 'open' && !everHeard) hello(); });
+
+  const playSound = () => sound.play().then(() => { blocked = false; }, e => { if (e.name !== 'AbortError') blocked = true; }).then(draw);
+  function ring(on) {
+    if (on !== ringing) { ringing = on; siren.src = on ? alarmSound : quiet; siren.play().catch(() => { blocked = true; }); }
+    else if (siren.paused) siren.play().catch(() => { blocked = true; });
+    if (on) navigator.vibrate?.([400, 200, 400]);
+  }
+
+  // What is wrong right now, worst first. Returns [title, text] or null.
+  function problem() {
+    const gone = Date.now() - last;
+    if (info?.stopped) return ['Baby phone was stopped', 'You are not hearing the baby.'];
+    if (gone > C.alarmAfterMs) return everHeard
+      ? ['Connection lost', `Nothing from the baby phone since ${new Date(last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Trying to reconnect.`]
+      : ["Can't reach the baby phone", 'Check that it is open on the baby screen and online.'];
+    if (!everHeard) return null;
+    if (info.hidden) return ['Baby phone left this page', 'Its screen is off or another app is open, so the sound may stop.'];
+    if (info.mic !== 'ok') return ["The baby phone's microphone stopped", 'A phone call or another app may have taken it.'];
+    if (Date.now() - soundAt > C.alarmAfterMs) return ['No sound is arriving', 'The phones are connected, but the sound has stopped.'];
+    if (blocked) return ['Sound is off on this phone', 'Tap the button below to hear the baby.'];
+    return null;
+  }
+  function draw() {
+    const bad = problem(), gone = Date.now() - last;
+    if (!bad) snooze = 0;
+    // Until the first contact this is just "still connecting", so no siren.
+    const loud = testing || (bad && everHeard && Date.now() > snooze);
+    ring(!!loud);
+    document.body.classList.toggle('alarm', !!(testing || bad && everHeard));
+    $('hush').hidden = !loud || testing;
+    $('unblock').hidden = !blocked;
+    const [title, text] = testing ? ['This is the alarm', 'It sounds when you can no longer hear the baby.'] : bad
+      || (!everHeard ? ['Connecting…', 'Looking for the baby phone.']
+        : gone > C.warnAfterMs ? ['Reconnecting…', 'The signal dropped a moment ago.']
+        : ['Listening', 'You can hear the baby. This microphone is off.']);
+    if ($('pTitle').textContent !== title) $('pTitle').textContent = title;
+    $('pText').textContent = text;
+    $('pMeter').style.width = (bad || !info ? 0 : info.level) + '%';
+    $('pBaby').textContent = info ? battText(info.batt) : 'Waiting';
+    $('pBatt').textContent = battText(myBattery());
+    $('pPath').textContent = gone > C.warnAfterMs ? 'None' : path;
+    $('pData').textContent = ((oldBytes + bytes) / 1e6).toFixed(1) + ' MB';
+    const low = b => b && !b.charging && b.pct <= 15;
+    note($('pNote'), low(info?.batt) ? 'The baby phone is running low. Plug it in.' : low(myBattery()) ? 'This phone is running low. Plug it in.'
+      : server === 'closed' && gone > C.warnAfterMs ? 'No internet connection on this phone.' : awakeProblem());
+  }
+  async function stats() {
+    const p = pc; if (!p || p.connectionState !== 'connected') return;
+    const all = await p.getStats(); let pair;
+    if (p !== pc) return;
+    all.forEach(s => {
+      if (s.type === 'inbound-rtp' && s.kind === 'audio') { if (s.bytesReceived > bytes) soundAt = Date.now(); bytes = s.bytesReceived; }
+      if (s.type === 'transport' && s.selectedCandidatePairId) pair = all.get(s.selectedCandidatePairId);
+    });
+    if (!pair) all.forEach(s => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
+    const a = pair && all.get(pair.localCandidateId)?.candidateType, b = pair && all.get(pair.remoteCandidateId)?.candidateType;
+    if (a) path = [a, b].includes('relay') ? 'Through relay' : [a, b].includes('srflx') ? 'Direct, over internet' : 'Direct, same network';
+  }
+  setInterval(() => {
+    stats().catch(() => {});
+    // Ask again when nothing has arrived for a while, giving each attempt time to finish.
+    if (Date.now() - last > 4000 && Date.now() - sidAt > 8000) hello();
+    draw();
+  }, 1000);
+  draw();
+  $('hush').onclick = () => { snooze = Date.now() + C.snoozeMs; draw(); };
+  $('unblock').onclick = () => { siren.play().catch(() => {}); playSound(); };
+  $('testAlarm').onclick = () => { testing = true; draw(); setTimeout(() => { testing = false; draw(); }, 3000); };
+  $('pStop').onclick = () => { pc?.close(); sig.close(); location.reload(); };
+}
+
+// ---------- first screen ----------
+const linkKey = () => /^#[\w-]{43}$/.test(location.hash) ? location.hash.slice(1) : null;
+$('beBaby').onclick = () => startBaby();
+$('beParent').onclick = () => {
+  const k = linkKey() || store.get('parentKey');
+  if (k) startParent(k);
+  else note($('homeMsg'), "First tap Baby phone on the other phone. Then scan the code it shows with this phone's camera.");
+};
+if (linkKey()) { // arrived by scanning the code
+  document.querySelector('#home h1').textContent = 'Ready to listen';
+  $('beBaby').hidden = true;
+  $('beParent').classList.add('main');
+  $('beParent').firstChild.textContent = 'Start listening';
+}
+addEventListener('hashchange', () => { if (!$('home').hidden) location.reload(); });
+if (!window.RTCPeerConnection || !navigator.mediaDevices) note($('homeMsg'), 'This browser cannot do it. Open the page in Safari on iPhone or Chrome on Android.');

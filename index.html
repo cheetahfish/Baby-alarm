@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#1b1433">
+<title>Baby monitor test</title>
+<style>
+:root{color-scheme:dark;--bg:#1b1433;--panel:#2a2050;--ink:#f6f0ff;--soft:#c3b6e6;--go:#ffd9a0;--ok:#9be8c0;--bad:#d3213f}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;min-height:100dvh;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,-apple-system,sans-serif;transition:background .3s}
+main{max-width:460px;min-height:100dvh;margin:auto;display:flex;flex-direction:column;gap:18px;padding:max(28px,env(safe-area-inset-top)) 20px max(24px,env(safe-area-inset-bottom))}
+h1{font-size:32px;line-height:1.1;margin:0}
+p{margin:0}.soft{color:var(--soft);font-size:15px}
+button{font:inherit;font-weight:650;color:var(--ink);background:var(--panel);border:0;border-radius:18px;min-height:52px;padding:12px 18px;cursor:pointer}
+button:focus-visible{outline:3px solid var(--go);outline-offset:3px}
+.big{min-height:130px;font-size:24px;text-align:left;padding:22px}
+.big small{display:block;font-size:15px;font-weight:400;margin-top:4px}
+.main{background:var(--go);color:#2b1a00}
+.push{margin-top:auto}
+#qr{background:#fff;border-radius:18px;padding:14px;width:min(100%,280px);margin:auto}#qr svg{display:block;width:100%;height:auto}
+.meter{height:26px;border-radius:13px;background:var(--panel);overflow:hidden}
+.meter i{display:block;height:100%;width:0;background:var(--ok);transition:width .15s}
+dl{margin:0;display:grid;grid-template-columns:1fr auto;gap:12px 16px;background:var(--panel);border-radius:18px;padding:18px}
+dt{color:var(--soft)}dd{margin:0;font-weight:650;text-align:right}
+.note{background:var(--go);color:#2b1a00;border-radius:18px;padding:14px 18px;font-weight:600}
+body.alarm{background:var(--bad)}body.alarm .soft,body.alarm dt{color:#fff}body.alarm dl,body.alarm .meter,body.alarm button:not(.main){background:#8f1029}
+.row{display:grid;gap:10px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main id="home">
+  <h1>Which phone is this?</h1>
+  <button class="big main" id="beBaby">Baby phone<small>Stays with the baby. Microphone on, speaker off.</small></button>
+  <button class="big" id="beParent">Parent phone<small>Stays with you. Speaker on, microphone off.</small></button>
+  <p id="homeMsg" class="note" role="alert" hidden></p>
+  <p class="soft push">Rough test version. Don't rely on it to look after a baby yet. Keep both screens on and this page open.</p>
+</main>
+
+<main id="baby" hidden>
+  <h1 id="bTitle" role="status">Starting…</h1>
+  <p id="bText" class="soft"></p>
+  <p id="bNote" class="note" role="alert" hidden></p>
+  <div id="pair" class="row">
+    <div id="qr" role="img" aria-label="Pairing code"></div>
+    <p class="soft">Scan this with the camera on the parent phone. You only do it once. Anyone with the code can listen, so don't share it.</p>
+    <button id="share">Send link instead</button>
+  </div>
+  <div><p class="soft">What the microphone hears</p><div class="meter"><i id="bMeter"></i></div></div>
+  <dl><dt>Parent phones listening</dt><dd id="bCount">0</dd><dt>This phone's battery</dt><dd id="bBatt"></dd></dl>
+  <div class="row push"><button id="showPair">Pair another phone</button><button id="reset">Forget all paired phones</button><button id="bStop">Stop</button></div>
+</main>
+
+<main id="parent" hidden>
+  <h1 id="pTitle" role="status">Connecting…</h1>
+  <p id="pText" class="soft"></p>
+  <button id="hush" class="main" hidden>Silence alarm for 2 minutes</button>
+  <button id="unblock" class="main" hidden>Tap to turn the sound on</button>
+  <p id="pNote" class="note" role="alert" hidden></p>
+  <div><p class="soft">Sound from the baby</p><div class="meter"><i id="pMeter"></i></div></div>
+  <dl><dt>Baby phone battery</dt><dd id="pBaby">Waiting</dd><dt>This phone's battery</dt><dd id="pBatt"></dd><dt>Connection</dt><dd id="pPath">Waiting</dd><dt>Sound data used</dt><dd id="pData">0 MB</dd></dl>
+  <div class="row push"><button id="testAlarm">Test the alarm</button><button id="pStop">Stop listening</button></div>
+</main>
+
+<audio id="sound" playsinline></audio>
+<audio id="siren" playsinline loop></audio>
+<script src="config.js"></script>
+<script src="qrcode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
