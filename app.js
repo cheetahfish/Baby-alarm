@@ -93,12 +93,16 @@ class PeerJsLink extends Link {
       let m; try { m = JSON.parse(e.data); } catch { return; }
       if (m.type === 'OPEN') this.opened();
       if (m.type === 'ID-TAKEN') this.onTaken();
-      if (m.type === 'OFFER' && m.payload) this.receive(m.src, m.payload);
+      if (m.type === 'CANDIDATE') { try { this.receive(m.src, JSON.parse(m.payload.candidate.candidate)); } catch { /* not ours */ } }
     };
     return ws;
   }
   ping() { this.ws.send('{"type":"HEARTBEAT"}'); }
-  send(dst, payload) { this.ws.send(JSON.stringify({ type: 'OFFER', dst, payload })); }
+  // The server hangs up on messages that aren't laid out like PeerJS's own, so the sealed text travels in a candidate's text field.
+  send(dst, sealed) {
+    const candidate = { candidate: JSON.stringify(sealed), sdpMid: '0', sdpMLineIndex: 0 };
+    this.ws.send(JSON.stringify({ type: 'CANDIDATE', dst, payload: { candidate, type: 'data', connectionId: 'dc_bm' } }));
+  }
 }
 
 // The few parts of MQTT 3.1.1 this needs. Each phone listens on a topic named after its id.
