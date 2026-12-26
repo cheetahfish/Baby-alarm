@@ -51,7 +51,7 @@ body.alarm{background:var(--bad)}body.alarm .soft,body.alarm dt{color:#fff}body.
     <button id="share">Send link instead</button>
   </div>
   <div><p class="soft">What the microphone hears</p><div class="meter"><i id="bMeter"></i></div></div>
-  <dl><dt>Parent phones listening</dt><dd id="bCount">0</dd><dt>This phone's battery</dt><dd id="bBatt"></dd></dl>
+  <dl><dt>Parent phones listening</dt><dd id="bCount">0</dd><dt>This phone's battery</dt><dd id="bBatt"></dd><dt>Connection services</dt><dd id="bServers"></dd></dl>
   <div class="row push"><button id="showPair">Pair another phone</button><button id="reset">Forget all paired phones</button><button id="bStop">Stop</button></div>
 </main>
 
@@ -62,14 +62,14 @@ body.alarm{background:var(--bad)}body.alarm .soft,body.alarm dt{color:#fff}body.
   <button id="unblock" class="main" hidden>Tap to turn the sound on</button>
   <p id="pNote" class="note" role="alert" hidden></p>
   <div><p class="soft">Sound from the baby</p><div class="meter"><i id="pMeter"></i></div></div>
-  <dl><dt>Baby phone battery</dt><dd id="pBaby">Waiting</dd><dt>This phone's battery</dt><dd id="pBatt"></dd><dt>Connection</dt><dd id="pPath">Waiting</dd><dt>Sound data used</dt><dd id="pData">0 MB</dd></dl>
+  <dl><dt>Baby phone battery</dt><dd id="pBaby">Waiting</dd><dt>This phone's battery</dt><dd id="pBatt"></dd><dt>Connection</dt><dd id="pPath">Waiting</dd><dt>Sound data used</dt><dd id="pData">0 MB</dd><dt>Connection services</dt><dd id="pServers"></dd></dl>
   <div class="row push"><button id="testAlarm">Test the alarm</button><button id="pStop">Stop listening</button></div>
 </main>
 
 <audio id="sound" playsinline></audio>
 <audio id="siren" playsinline loop></audio>
-<script src="config.js"></script>
-<script src="qrcode.js"></script>
-<script src="app.js"></script>
+<script src="config.js?v=2"></script>
+<script src="qrcode.js?v=2"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

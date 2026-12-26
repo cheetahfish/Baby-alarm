@@ -31,37 +31,110 @@ async function unseal(key, p) {
   return JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(p.iv) }, key.aes, unb64(p.d))));
 }
 
-// ---------- signalling: a self-healing socket to a PeerJS server ----------
+// ---------- signalling: how the phones find each other ----------
+// Every message goes through all the public servers at once, so one slow or broken server doesn't matter.
 class Signal {
-  constructor(key, id, token, onMessage, onState) {
-    Object.assign(this, { key, id, token, onMessage, onState, tries: 0, closed: false, inbox: Promise.resolve() });
-    this.open();
-    this.beat = setInterval(() => this.raw({ type: 'HEARTBEAT' }), 5000);
-    this.online = () => { if (this.ws.readyState > 1) { clearTimeout(this.timer); this.open(); } };
+  constructor(key, id, token, onMessage, onOpen) {
+    this.key = key; this.seen = new Set(); this.started = Date.now(); this.taken = false;
+    let inbox = Promise.resolve();
+    // One at a time, so an address never overtakes the offer it belongs to.
+    const receive = (from, sealed) => {
+      inbox = inbox.then(async () => {
+        const m = await unseal(key, sealed);
+        if (this.closed || this.seen.has(m.n)) return; // the same message also arrived through another server
+        this.seen.add(m.n);
+        if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value);
+        await onMessage(from, m);
+      }).catch(err => console.warn('ignored message', err.name));
+    };
+    this.links = C.signals.map(s => new (s.type === 'mqtt' ? MqttLink : PeerJsLink)(s.url, id, token, receive, onOpen, () => { this.taken = true; }));
+    this.online = () => this.links.forEach(l => l.retryNow());
     addEventListener('online', this.online);
+  }
+  get up() { return this.links.filter(l => l.ready).length; }
+  get count() { return `${this.up} of ${this.links.length} connected`; }
+  problem() { // empty for the first seconds, while the servers are still answering
+    if (this.up || Date.now() - this.started < C.warnAfterMs) return '';
+    return navigator.onLine ? "Can't reach the services that connect the phones. Trying again…" : 'No internet connection on this phone.';
+  }
+  async send(dst, obj) {
+    const sealed = await seal(this.key, { ...obj, n: rand(9) });
+    this.links.forEach(l => l.ready && l.send(dst, sealed));
+  }
+  close() { this.closed = true; removeEventListener('online', this.online); this.links.forEach(l => l.close()); }
+}
+
+// A WebSocket that reconnects by itself. Subclasses speak the server's language.
+class Link {
+  constructor(url, id, token, receive, onOpen, onTaken) {
+    Object.assign(this, { url, id, token, receive, onOpen, onTaken, tries: 0, ready: false, closed: false });
+    this.open();
+    this.beat = setInterval(() => { if (this.ws.readyState === 1) this.ping(); }, 5000);
   }
   open() {
     if (this.closed) return;
-    const ws = this.ws = new WebSocket(`${C.signal}?key=peerjs&id=${this.id}&token=${this.token}&version=1.5.5`);
-    ws.onmessage = e => {
-      let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.type === 'OPEN') { this.tries = 0; this.onState('open'); }
-      if (m.type === 'ID-TAKEN') this.onState('taken');
-      // One at a time, so an address never overtakes the offer it belongs to.
-      if (m.type === 'OFFER' && m.payload) this.inbox = this.inbox.then(async () => {
-        if (!this.closed) await this.onMessage(m.src, await unseal(this.key, m.payload));
-      }).catch(err => console.warn('ignored message', err.name));
-    };
+    const ws = this.ws = this.connect();
+    this.slow = setTimeout(() => { if (ws.readyState === 0) ws.close(); }, 15000);
     ws.onclose = () => {
       if (this.closed || ws !== this.ws) return;
-      this.onState('closed');
+      this.ready = false; clearTimeout(this.slow);
       this.timer = setTimeout(() => this.open(), Math.min(10000, 1000 * 2 ** this.tries++));
     };
   }
-  raw(m) { if (this.ws.readyState === 1) this.ws.send(JSON.stringify(m)); }
-  async send(dst, obj) { this.raw({ type: 'OFFER', dst, payload: await seal(this.key, obj) }); }
-  close() { this.closed = true; clearInterval(this.beat); clearTimeout(this.timer); removeEventListener('online', this.online); this.ws.close(); }
+  opened() { this.ready = true; this.tries = 0; this.onOpen(); }
+  retryNow() { if (this.ws.readyState > 1) { clearTimeout(this.timer); this.open(); } }
+  close() { this.closed = true; this.ready = false; clearInterval(this.beat); clearTimeout(this.timer); clearTimeout(this.slow); this.ws.close(); }
 }
+
+class PeerJsLink extends Link {
+  connect() {
+    const ws = new WebSocket(`${this.url}?key=peerjs&id=${this.id}&token=${this.token}&version=1.5.5`);
+    ws.onmessage = e => {
+      let m; try { m = JSON.parse(e.data); } catch { return; }
+      if (m.type === 'OPEN') this.opened();
+      if (m.type === 'ID-TAKEN') this.onTaken();
+      if (m.type === 'OFFER' && m.payload) this.receive(m.src, m.payload);
+    };
+    return ws;
+  }
+  ping() { this.ws.send('{"type":"HEARTBEAT"}'); }
+  send(dst, payload) { this.ws.send(JSON.stringify({ type: 'OFFER', dst, payload })); }
+}
+
+// The few parts of MQTT 3.1.1 this needs. Each phone listens on a topic named after its id.
+class MqttLink extends Link {
+  connect() {
+    const ws = new WebSocket(this.url, 'mqtt');
+    ws.binaryType = 'arraybuffer';
+    let buf = new Uint8Array(0);
+    ws.onopen = () => this.packet(0x10, [...mqttText('MQTT'), 4, 2, 0, 30, ...mqttText('bm' + rand(15).replace(/[-_]/g, 'x'))]);
+    ws.onmessage = e => {
+      const more = new Uint8Array(e.data), all = new Uint8Array(buf.length + more.length);
+      all.set(buf); all.set(more, buf.length); buf = all;
+      for (;;) { // a frame can hold several packets, or part of one
+        let len = 0, shift = 0, i = 1, byte = 128;
+        while (byte & 128 && i < buf.length) { byte = buf[i++]; len += (byte & 127) * 2 ** shift; shift += 7; }
+        if (byte & 128 || buf.length < i + len) return;
+        const type = buf[0] >> 4, body = buf.subarray(i, i + len);
+        buf = buf.slice(i + len);
+        if (type === 2) { if (body[1]) ws.close(); else this.packet(0x82, [0, 1, ...mqttText(C.topic + this.id), 0]); }
+        if (type === 9) { if (body[2] === 128) ws.close(); else this.opened(); }
+        if (type === 3) {
+          try { const m = JSON.parse(dec.decode(body.subarray(2 + body[0] * 256 + body[1]))); this.receive(m.src, m.payload); } catch { /* not ours */ }
+        }
+      }
+    };
+    return ws;
+  }
+  packet(head, body) {
+    const len = []; let n = body.length;
+    do { len.push(n % 128 + (n > 127 ? 128 : 0)); n = Math.floor(n / 128); } while (n);
+    this.ws.send(new Uint8Array([head, ...len, ...body]));
+  }
+  ping() { this.packet(0xc0, []); }
+  send(dst, payload) { this.packet(0x30, [...mqttText(C.topic + dst), ...enc.encode(JSON.stringify({ src: this.id, payload }))]); }
+}
+const mqttText = s => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b]; };
 
 // ---------- things both phones do ----------
 let battery = null;
@@ -112,7 +185,7 @@ async function startBaby() {
 
   const an = ctx.createAnalyser(); an.fftSize = 2048;
   const buf = new Float32Array(an.fftSize);
-  let source, track, level = 0, lastSound = Date.now(), restarting = false, server = 'starting', pairOpen = !store.get('hasPaired');
+  let source, track, level = 0, lastSound = Date.now(), restarting = false, pairOpen = !store.get('hasPaired');
   const useStream = s => {
     source?.disconnect(); stream = s; track = s.getAudioTracks()[0];
     source = ctx.createMediaStreamSource(s); source.connect(an);
@@ -156,7 +229,7 @@ async function startBaby() {
     if (!p || p.sid !== m.sid) return;
     if (m.t === 'answer') await p.pc.setRemoteDescription(m.sdp);
     if (m.t === 'ice') await p.pc.addIceCandidate(m.c);
-  }, s => { server = s; });
+  }, () => {});
 
   const micState = () => {
     if (track.readyState !== 'live' || track.muted) return 'blocked';
@@ -184,8 +257,9 @@ async function startBaby() {
     $('bTitle').textContent = n ? 'Listening to the baby' : pairOpen ? 'Pair the parent phone' : 'Waiting for the parent phone';
     $('bText').textContent = n ? 'Put this phone near the baby, plugged in, with the screen on. It makes no sound itself.' : 'Nobody can hear the baby yet.';
     note($('bNote'), mic !== 'ok' ? 'The microphone has stopped. Tap Stop, then start again if this stays.'
-      : server === 'taken' ? 'This baby phone is already running in another tab.'
-      : server === 'closed' && !n ? 'No internet connection. Trying again…' : awakeProblem());
+      : sig.taken ? 'This baby phone is already running in another tab.'
+      : !n && sig.problem() || awakeProblem());
+    $('bServers').textContent = sig.count;
   }
   setInterval(tick, 500); tick();
   document.addEventListener('visibilitychange', () => send());
@@ -223,7 +297,7 @@ async function startParent(secret) {
   show('parent'); wantLock = true; keepAwake(); await readBattery;
 
   const me = 'bp' + rand(15).replace(/[-_]/g, 'x');
-  let pc = null, sid = '', sidAt = 0, last = Date.now(), info = null, everHeard = false, server = 'starting';
+  let pc = null, sid = '', sidAt = 0, last = Date.now(), info = null, everHeard = false;
   let snooze = 0, testing = false, ringing = false, blocked = false, path = 'Waiting', bytes = 0, oldBytes = 0, soundAt = Date.now();
 
   function hello() { // ask the baby phone for a fresh connection
@@ -247,7 +321,11 @@ async function startParent(secret) {
       sig.send(from, { t: 'answer', sid: mine, sdp: p.localDescription });
     }
     if (m.t === 'ice' && pc) await pc.addIceCandidate(m.c);
-  }, s => { server = s; if (s === 'open' && Date.now() - last > 2000 || s === 'open' && !everHeard) hello(); });
+  }, () => { // one more server is ready; the baby phone may only be reachable through this one
+    if (everHeard && Date.now() - last < 2000) return;
+    if (sid && Date.now() - sidAt < 8000) sig.send(key.room, { t: 'hello', sid });
+    else hello();
+  });
 
   const playSound = () => sound.play().then(() => { blocked = false; }, e => { if (e.name !== 'AbortError') blocked = true; }).then(draw);
   function ring(on) {
@@ -292,7 +370,8 @@ async function startParent(secret) {
     $('pData').textContent = ((oldBytes + bytes) / 1e6).toFixed(1) + ' MB';
     const low = b => b && !b.charging && b.pct <= 15;
     note($('pNote'), low(info?.batt) ? 'The baby phone is running low. Plug it in.' : low(myBattery()) ? 'This phone is running low. Plug it in.'
-      : server === 'closed' && gone > C.warnAfterMs ? 'No internet connection on this phone.' : awakeProblem());
+      : gone > C.warnAfterMs && sig.problem() || awakeProblem());
+    $('pServers').textContent = sig.count;
   }
   async function stats() {
     const p = pc; if (!p || p.connectionState !== 'connected') return;

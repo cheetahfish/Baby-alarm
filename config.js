@@ -1,7 +1,13 @@
 // Servers this test version leans on. They introduce the phones to each other;
 // the introduction is encrypted with the pairing key, and so is the sound.
 window.CONFIG = {
-  signal: 'wss://0.peerjs.com/peerjs', // free public PeerJS server, replace before launch
+  // Free public servers, all used at once. Replace before launch.
+  signals: [
+    { type: 'peerjs', url: 'wss://0.peerjs.com/peerjs' },
+    { type: 'mqtt', url: 'wss://broker.emqx.io:8084/mqtt' },
+    { type: 'mqtt', url: 'wss://broker.hivemq.com:8884/mqtt' },
+  ],
+  topic: 'baby-monitor-test/', // start of the MQTT topic names
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     // Free public relay, used only when the phones cannot reach each other directly.
