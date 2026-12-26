@@ -10,8 +10,8 @@ window.CONFIG = {
   topic: 'baby-monitor-test/', // start of the MQTT topic names
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
-    // Free public relay, used only when the phones cannot reach each other directly.
-    { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    // No relay: PeerJS's free ones are gone. Networks that block direct paths need one of our own.
   ],
   warnAfterMs: 5000,   // no sign of life: show "reconnecting"
   alarmAfterMs: 10000, // no sign of life: sound the alarm

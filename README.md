@@ -8,4 +8,15 @@ It is hosted with GitHub Pages, from the root of this branch. Open it on the pho
 - `config.js`: servers and alarm timings
 - `qrcode.js`: qrcode-generator 2.0.4 (MIT)
 
-Known limits: both screens must stay on, iPhone browsers don't share the battery level, and setting up a connection needs internet, even at home. The three servers that connect the phones, and the relay, are free public ones. Messages through them are encrypted with the pairing key. Raise `?v=` in `index.html` after a script change, so phones don't keep an old copy.
+Known limits: both screens must stay on, iPhone browsers don't share the battery level, and setting up a connection needs internet, even at home. The three servers that connect the phones are free public ones. There is no relay, so networks that block direct connections between phones don't work. Messages through them are encrypted with the pairing key. Raise `?v=` in `index.html` and `VERSION` in `app.js` after a script change, so phones don't keep an old copy.
+
+## Debug code
+
+Both screens show a line such as `P4 S110 H1 O1 Nwi-/w-- connected`.
+
+- `P4` or `B4`: parent or baby phone, and the page version. Both phones should show the same version.
+- `S110`: which connection servers answered, in the order of `config.js`. 1 is yes.
+- `H`: requests to connect, sent (parent) or received (baby).
+- `O` (parent): offers received from the baby phone. `A` (baby): answers received from the parent phone.
+- `N`: network paths found by this phone / by the other. `w` local network, `i` internet, `r` relay.
+- Last word: the state of the direct connection.

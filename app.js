@@ -1,4 +1,5 @@
 'use strict';
+const VERSION = 4; // keep the same as ?v= in index.html
 const $ = id => document.getElementById(id);
 const C = window.CONFIG;
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -52,6 +53,7 @@ class Signal {
     addEventListener('online', this.online);
   }
   get up() { return this.links.filter(l => l.ready).length; }
+  get code() { return this.links.map(l => +l.ready).join(''); }
   get count() { return `${this.up} of ${this.links.length} connected`; }
   problem() { // empty for the first seconds, while the servers are still answering
     if (this.up || Date.now() - this.started < C.warnAfterMs) return '';
@@ -141,6 +143,12 @@ class MqttLink extends Link {
 const mqttText = s => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b]; };
 
 // ---------- things both phones do ----------
+// One line that says how far the connection got, readable from a photo. Explained in README.md.
+const debugCode = (role, sig, a, b, mine, theirs, pc) => {
+  const kinds = set => [['host', 'w'], ['srflx', 'i'], ['relay', 'r']].map(([t, c]) => set.has(t) ? c : '-').join('');
+  return `${role}${VERSION} S${sig.code} ${a} ${b} N${kinds(mine)}/${kinds(theirs)} ${pc ? pc.iceConnectionState : 'idle'}`;
+};
+const iceType = c => new RTCIceCandidate(c).type;
 let battery = null;
 const readBattery = navigator.getBattery
   ? navigator.getBattery().then(b => { battery = b; }).catch(() => {}) : Promise.resolve();
@@ -177,7 +185,8 @@ async function startBaby() {
   const key = await openKey(secret);
   show('baby'); wantLock = true; keepAwake(); await readBattery;
 
-  const link = location.href.split('#')[0] + '#' + secret;
+  // The version makes the other phone load this same page rather than an older saved copy.
+  const link = location.href.split(/[?#]/)[0] + '?v=' + VERSION + '#' + secret;
   const qr = qrcode(0, 'M'); qr.addData(link); qr.make();
   $('qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
   $('share').onclick = async () => {
@@ -212,16 +221,21 @@ async function startBaby() {
     restarting = false;
   }
 
+  let hellos = 0, answers = 0, recent = null; // for the debug code
   const drop = id => { const p = parents.get(id); if (p) { p.pc.close(); parents.delete(id); } };
   const sig = new Signal(key, key.room, key.token, async (from, m) => {
     if (m.t === 'hello') {
+      hellos++;
       if (parents.get(from)?.sid === m.sid) return;
       drop(from);
       const pc = new RTCPeerConnection({ iceServers: C.iceServers });
-      const p = { pc, dc: pc.createDataChannel('status'), sid: m.sid };
-      parents.set(from, p);
+      const p = { pc, dc: pc.createDataChannel('status'), sid: m.sid, mine: new Set(), theirs: new Set() };
+      parents.set(from, p); recent = p;
       pc.addTrack(track, stream);
-      pc.onicecandidate = e => e.candidate && sig.send(from, { t: 'ice', sid: m.sid, c: e.candidate });
+      pc.onicecandidate = e => {
+        if (!e.candidate?.candidate) return;
+        p.mine.add(e.candidate.type); sig.send(from, { t: 'ice', sid: m.sid, c: e.candidate });
+      };
       pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' && parents.get(from) === p) drop(from); };
       p.dc.onopen = () => { store.set('hasPaired', '1'); pairOpen = false; tick(); };
       p.dc.onclose = () => { if (parents.get(from) === p) drop(from); };
@@ -231,8 +245,8 @@ async function startBaby() {
     }
     const p = parents.get(from);
     if (!p || p.sid !== m.sid) return;
-    if (m.t === 'answer') await p.pc.setRemoteDescription(m.sdp);
-    if (m.t === 'ice') await p.pc.addIceCandidate(m.c);
+    if (m.t === 'answer') { answers++; await p.pc.setRemoteDescription(m.sdp); }
+    if (m.t === 'ice') { p.theirs.add(iceType(m.c)); await p.pc.addIceCandidate(m.c); }
   }, () => {});
 
   const micState = () => {
@@ -264,6 +278,7 @@ async function startBaby() {
       : sig.taken ? 'This baby phone is already running in another tab.'
       : !n && sig.problem() || awakeProblem());
     $('bServers').textContent = sig.count;
+    $('bCode').textContent = debugCode('B', sig, 'H' + hellos, 'A' + answers, recent?.mine ?? new Set(), recent?.theirs ?? new Set(), recent?.pc);
   }
   setInterval(tick, 500); tick();
   document.addEventListener('visibilitychange', () => send());
@@ -301,30 +316,34 @@ async function startParent(secret) {
   show('parent'); wantLock = true; keepAwake(); await readBattery;
 
   const me = 'bp' + rand(15).replace(/[-_]/g, 'x');
-  let pc = null, sid = '', sidAt = 0, last = Date.now(), info = null, everHeard = false;
-  let snooze = 0, testing = false, ringing = false, blocked = false, path = 'Waiting', bytes = 0, oldBytes = 0, soundAt = Date.now();
+  let pc = null, sid = '', sidAt = 0, triedAt = 0, last = Date.now(), info = null, everHeard = false;
+  let hellos = 0, offers = 0, mine = new Set(), theirs = new Set(), snooze = 0, testing = false, ringing = false, blocked = false, path = 'Waiting', bytes = 0, oldBytes = 0, soundAt = Date.now();
 
   function hello() { // ask the baby phone for a fresh connection
     pc?.close(); pc = null; oldBytes += bytes; bytes = 0;
-    sid = rand(6); sidAt = Date.now();
+    sid = rand(6); sidAt = Date.now(); triedAt = 0; hellos++;
     sig.send(key.room, { t: 'hello', sid });
   }
   const sig = new Signal(key, me, rand(12), async (from, m) => {
     if (from !== key.room || m.sid !== sid) return;
     if (m.t === 'offer') {
-      const mine = m.sid;
+      const forSid = m.sid;
+      offers++; triedAt = Date.now(); mine.clear(); theirs.clear();
       pc?.close();
       const p = pc = new RTCPeerConnection({ iceServers: C.iceServers });
-      p.onicecandidate = e => e.candidate && sig.send(from, { t: 'ice', sid: mine, c: e.candidate });
+      p.onicecandidate = e => {
+        if (!e.candidate?.candidate) return;
+        mine.add(e.candidate.type); sig.send(from, { t: 'ice', sid: forSid, c: e.candidate });
+      };
       p.ontrack = e => { sound.srcObject = e.streams[0]; playSound(); };
       p.ondatachannel = e => {
         e.channel.onmessage = x => { if (p === pc) { info = JSON.parse(x.data); last = Date.now(); if (!everHeard) soundAt = last; everHeard = true; draw(); } };
       };
       await p.setRemoteDescription(m.sdp);
       await p.setLocalDescription(await p.createAnswer());
-      sig.send(from, { t: 'answer', sid: mine, sdp: p.localDescription });
+      sig.send(from, { t: 'answer', sid: forSid, sdp: p.localDescription });
     }
-    if (m.t === 'ice' && pc) await pc.addIceCandidate(m.c);
+    if (m.t === 'ice' && pc) { theirs.add(iceType(m.c)); await pc.addIceCandidate(m.c); }
   }, () => { // one more server is ready; the baby phone may only be reachable through this one
     if (everHeard && Date.now() - last < 2000) return;
     if (sid && Date.now() - sidAt < 8000) sig.send(key.room, { t: 'hello', sid });
@@ -344,6 +363,7 @@ async function startParent(secret) {
     if (info?.stopped) return ['Baby phone was stopped', 'You are not hearing the baby.'];
     if (gone > C.alarmAfterMs) return everHeard
       ? ['Connection lost', `Nothing from the baby phone since ${new Date(last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Trying to reconnect.`]
+      : offers ? ['Found the baby phone, but the network blocks the sound', 'Put both phones on the same home Wi-Fi. Guest and café networks often block phones from talking to each other.']
       : ["Can't reach the baby phone", 'Check that it is open on the baby screen and online.'];
     if (!everHeard) return null;
     if (info.hidden) return ['Baby phone left this page', 'Its screen is off or another app is open, so the sound may stop.'];
@@ -371,6 +391,7 @@ async function startParent(secret) {
     $('pBaby').textContent = info ? battText(info.batt) : 'Waiting';
     $('pBatt').textContent = battText(myBattery());
     $('pPath').textContent = gone > C.warnAfterMs ? 'None' : path;
+    $('pCode').textContent = debugCode('P', sig, 'H' + hellos, 'O' + offers, mine, theirs, pc);
     $('pData').textContent = ((oldBytes + bytes) / 1e6).toFixed(1) + ' MB';
     const low = b => b && !b.charging && b.pct <= 15;
     note($('pNote'), low(info?.batt) ? 'The baby phone is running low. Plug it in.' : low(myBattery()) ? 'This phone is running low. Plug it in.'
@@ -392,7 +413,7 @@ async function startParent(secret) {
   setInterval(() => {
     stats().catch(() => {});
     // Ask again when nothing has arrived for a while, giving each attempt time to finish.
-    if (Date.now() - last > 4000 && Date.now() - sidAt > 8000) hello();
+    if (Date.now() - last > 4000 && Date.now() - sidAt > 8000 && Date.now() - triedAt > 15000) hello();
     draw();
   }, 1000);
   draw();
@@ -416,5 +437,11 @@ if (linkKey()) { // arrived by scanning the code
   $('beParent').classList.add('main');
   $('beParent').firstChild.textContent = 'Start listening';
 }
+$('version').textContent = 'Version ' + VERSION;
+// Browsers may keep an old copy for ten minutes, which breaks pairing with a phone that has the new one.
+fetch(location.pathname + '?t=' + Date.now(), { cache: 'no-store' }).then(r => r.text()).then(t => {
+  const newest = +t.match(/app\.js\?v=(\d+)/)?.[1];
+  if (newest > VERSION && !$('home').hidden && !location.search.includes('v=' + newest)) location.replace(location.pathname + '?v=' + newest + location.hash);
+}).catch(() => {});
 addEventListener('hashchange', () => { if (!$('home').hidden) location.reload(); });
 if (!window.RTCPeerConnection || !navigator.mediaDevices) note($('homeMsg'), 'This browser cannot do it. Open the page in Safari on iPhone or Chrome on Android.');
